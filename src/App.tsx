@@ -141,9 +141,19 @@ export default function App() {
     if (!accessToken || !settings.spreadsheetId) return;
 
     try {
-      // 1. Settings
+      // 1. Settings from Google Sheets
       const s = await readSettings(accessToken, settings.spreadsheetId);
       setSettings(s);
+
+      // Silently sync latest Google Sheets SETTINGS to backend persistent store
+      fetch('/api/config/sync-from-sheets', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ spreadsheetId: settings.spreadsheetId }),
+      }).catch(() => {});
 
       // 2. Admins & Roles
       const admins = await readAdmins(accessToken, settings.spreadsheetId);
