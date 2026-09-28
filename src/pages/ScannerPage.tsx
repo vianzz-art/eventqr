@@ -11,7 +11,6 @@ import {
   VolumeX,
   Clock,
   Scan,
-  Sparkles,
 } from 'lucide-react';
 import { Participant, AdminRole } from '../types';
 
@@ -56,6 +55,11 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
   const animFrameIdRef = useRef<number | null>(null);
   const lastScannedTimeRef = useRef<number>(0);
 
+  // Refs avoid stale React state inside the camera animation loop.
+  const cameraActiveRef = useRef(false);
+  const scanningRef = useRef(false);
+  const processingRef = useRef(false);
+
   // Play audio chime
   const playSound = (type: 'beep' | 'success' | 'warning' | 'error') => {
     if (!soundEnabled) return;
@@ -88,82 +92,191 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
     }
   };
 
+  // Scanner loop using jsQR.
+  // IMPORTANT: use refs instead of the cameraActive state so the loop
+  // does not stop because of a stale closure from the first render.
+  const tick = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+
+    if (
+      !cameraActiveRef.current ||
+      !scanningRef.current ||
+      processingRef.current ||
+      !video ||
+      !canvas ||
+      video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+      video.videoWidth <= 0 ||
+      video.videoHeight <= 0
+    ) {
+      animFrameIdRef.current = cameraActiveRef.current
+        ? requestAnimationFrame(tick)
+        : null;
+      return;
+    }
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      animFrameIdRef.current = requestAnimationFrame(tick);
+      return;
+    }
+
+    // Keep the source resolution for reliable detection, but ensure a valid
+    // canvas is always allocated after the camera reports its real dimensions.
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    try {
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const code = jsQR(imageData.data, imageData.width, imageData.height, {
+        inversionAttempts: 'attemptBoth',
+      });
+
+      if (code?.data) {
+        const now = Date.now();
+
+        // Prevent duplicate callbacks from the same QR while the UI updates.
+        if (now - lastScannedTimeRef.current > 1200) {
+          lastScannedTimeRef.current = now;
+          scanningRef.current = false;
+          handleDetectedCode(code.data);
+          animFrameIdRef.current = null;
+          return;
+        }
+      }
+    } catch (error) {
+      console.warn('QR decode error:', error);
+    }
+
+    animFrameIdRef.current = requestAnimationFrame(tick);
+  };
+
   // Start video stream
   const startCamera = async () => {
     setCameraError(null);
+
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('getUserMedia is not supported in this browser.');
+      }
+
+      // Stop any previous stream before starting another one.
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+
+      cameraActiveRef.current = false;
+      scanningRef.current = false;
+
       const constraints: MediaStreamConstraints = {
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
           height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 30 },
         },
+        audio: false,
       };
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.setAttribute('playsinline', 'true');
-        await videoRef.current.play();
-        setCameraActive(true);
-        requestAnimationFrame(tick);
+
+      const video = videoRef.current;
+      if (!video) {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        throw new Error('Elemen kamera belum siap.');
       }
+
+      video.srcObject = stream;
+      video.setAttribute('playsinline', 'true');
+      video.muted = true;
+
+      // Wait for actual camera metadata before starting decode.
+      await new Promise<void>((resolve) => {
+        if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          resolve();
+          return;
+        }
+
+        const onLoadedMetadata = () => {
+          video.removeEventListener('loadedmetadata', onLoadedMetadata);
+          resolve();
+        };
+
+        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      });
+
+      await video.play();
+
+      setCameraActive(true);
+      cameraActiveRef.current = true;
+      scanningRef.current = true;
+      lastScannedTimeRef.current = 0;
+
+      if (animFrameIdRef.current !== null) {
+        cancelAnimationFrame(animFrameIdRef.current);
+      }
+      animFrameIdRef.current = requestAnimationFrame(tick);
     } catch (err: any) {
       console.error('Camera access error:', err);
-      setCameraError('Tidak dapat mengakses kamera. Pastikan izin kamera telah diberikan di browser.');
+
+      cameraActiveRef.current = false;
+      scanningRef.current = false;
+
+      const message = String(err?.message || '').toLowerCase();
+
+      if (err?.name === 'NotAllowedError' || message.includes('permission')) {
+        setCameraError('Izin kamera ditolak. Izinkan kamera untuk situs ini lalu tekan Coba Lagi.');
+      } else if (err?.name === 'NotFoundError') {
+        setCameraError('Kamera tidak ditemukan pada perangkat ini.');
+      } else if (err?.name === 'NotReadableError') {
+        setCameraError('Kamera sedang digunakan aplikasi lain. Tutup aplikasi yang memakai kamera lalu coba lagi.');
+      } else {
+        setCameraError('Tidak dapat mengakses kamera. Pastikan izin kamera telah diberikan di browser.');
+      }
+
       setCameraActive(false);
     }
   };
 
   // Stop video stream
   const stopCamera = () => {
+    cameraActiveRef.current = false;
+    scanningRef.current = false;
+    processingRef.current = false;
+
+    if (animFrameIdRef.current !== null) {
+      cancelAnimationFrame(animFrameIdRef.current);
+      animFrameIdRef.current = null;
+    }
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
-    if (animFrameIdRef.current) {
-      cancelAnimationFrame(animFrameIdRef.current);
-      animFrameIdRef.current = null;
+
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
     }
+
     setCameraActive(false);
-  };
-
-  // Scanner loop using jsQR
-  const tick = () => {
-    if (videoRef.current && videoRef.current.readyState === videoRef.current.HAVE_ENOUGH_DATA) {
-      const video = videoRef.current;
-      const canvas = canvasRef.current;
-      if (canvas) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(imageData.data, imageData.width, imageData.height, {
-            inversionAttempts: 'dontInvert',
-          });
-
-          if (code && code.data) {
-            const now = Date.now();
-            if (now - lastScannedTimeRef.current > 2500) {
-              lastScannedTimeRef.current = now;
-              handleDetectedCode(code.data);
-            }
-          }
-        }
-      }
-    }
-
-    if (cameraActive) {
-      animFrameIdRef.current = requestAnimationFrame(tick);
-    }
   };
 
   useEffect(() => {
     startCamera();
-    return () => stopCamera();
+
+    return () => {
+      stopCamera();
+    };
+    // The scanner should initialize exactly once when this page mounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleDetectedCode = (code: string) => {
@@ -173,10 +286,32 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
     playSound('beep');
     setScannedId(raw);
 
-    const cleanRaw = raw.toUpperCase();
-    const cleanDigits = raw.replace(/\D/g, '');
+    // QR payload may be a plain ID/token OR a URL containing the ID.
+    let normalizedValue = raw;
 
-    // Match participant by ID, QR Token, or WhatsApp
+    try {
+      const parsed = new URL(raw);
+      const candidate =
+        parsed.searchParams.get('id') ||
+        parsed.searchParams.get('registrationId') ||
+        parsed.searchParams.get('registration_id') ||
+        parsed.searchParams.get('ticket') ||
+        parsed.searchParams.get('token');
+
+      if (candidate) {
+        normalizedValue = candidate;
+      } else {
+        const lastSegment = parsed.pathname.split('/').filter(Boolean).pop();
+        if (lastSegment) normalizedValue = lastSegment;
+      }
+    } catch {
+      // Plain-text QR payload; keep raw value.
+    }
+
+    const cleanRaw = normalizedValue.trim().toUpperCase();
+    const cleanDigits = normalizedValue.replace(/\D/g, '');
+
+    // Match participant by Registration ID, QR Token, or WhatsApp.
     const found = participants.find(
       (p) =>
         p.id.toUpperCase() === cleanRaw ||
@@ -224,9 +359,10 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
   };
 
   const handleConfirmCheckIn = async () => {
-    if (!matchedParticipant) return;
-    setIsProcessing(true);
+    if (!matchedParticipant || processingRef.current) return;
 
+    processingRef.current = true;
+    setIsProcessing(true);
     try {
       const result = await onExecuteCheckIn(matchedParticipant);
       if (result.success) {
@@ -252,6 +388,7 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
       setStatusMessage(err?.message || 'Terjadi kesalahan saat memproses check-in.');
       playSound('error');
     } finally {
+      processingRef.current = false;
       setIsProcessing(false);
     }
   };
@@ -261,6 +398,12 @@ export const ScannerPage: React.FC<ScannerPageProps> = ({
     setMatchedParticipant(null);
     setScanStatus('IDLE');
     setStatusMessage('');
+    processingRef.current = false;
+    scanningRef.current = cameraActiveRef.current;
+
+    if (cameraActiveRef.current && animFrameIdRef.current === null) {
+      animFrameIdRef.current = requestAnimationFrame(tick);
+    }
   };
 
   return (
