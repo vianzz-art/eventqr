@@ -34,12 +34,20 @@ import { generateQrDataUrl } from './services/qrService';
 import { Participant, LogEntry, EventSettings, AdminRole, PaymentStatus } from './types';
 
 export default function App() {
-  // Routing
+  // Routing: preserve every /admin/* sub-route across direct loads and refreshes
   const [currentRoute, setCurrentRoute] = useState<string>(() => {
     const p = window.location.pathname;
-    return p === '/' || p === '/register' || p === '/lookup' || p === '/scanner' || p === '/payment' || p === '/admin' || p === '/health'
-      ? p
-      : '/';
+    const isKnownRoute =
+      p === '/' ||
+      p === '/register' ||
+      p === '/lookup' ||
+      p === '/scanner' ||
+      p === '/payment' ||
+      p === '/health' ||
+      p === '/admin' ||
+      p.startsWith('/admin/');
+
+    return isKnownRoute ? p : '/';
   });
 
   // Auth State
@@ -132,7 +140,7 @@ export default function App() {
     ) => {
       const activeToken = tokenToUse || accessToken;
       const sheetId = targetSheetId || settings.spreadsheetId;
-      const authUser = userToUse || getCurrentUser() || user;
+      const authUser = userToUse || getCurrentUser();
       const cleanUserEmail = authUser?.email?.trim().toLowerCase() || '';
 
       if (!activeToken) {
@@ -207,7 +215,7 @@ export default function App() {
         setIsRefreshingAuth(false);
       }
     },
-    [accessToken, settings.spreadsheetId, user]
+    [accessToken, settings.spreadsheetId]
   );
 
   // Initialize Auth
@@ -515,7 +523,13 @@ export default function App() {
         )}
 
         {(currentRoute === '/scanner' || currentRoute === '/admin/scanner') &&
-          (adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'CHECKIN' ? (
+          (isRefreshingAuth ? (
+            <div className="min-h-[60vh] flex items-center justify-center">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-5 text-slate-200 shadow-xl">
+                Memverifikasi akses panitia…
+              </div>
+            </div>
+          ) : adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'CHECKIN' ? (
             <ScannerPage
               participants={participants}
               adminRole={adminRole}
@@ -539,7 +553,13 @@ export default function App() {
           ))}
 
         {(currentRoute === '/payment' || currentRoute === '/admin/pembayaran') &&
-          (adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'FINANCE' ? (
+          (isRefreshingAuth ? (
+            <div className="min-h-[60vh] flex items-center justify-center">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-5 text-slate-200 shadow-xl">
+                Memverifikasi akses panitia…
+              </div>
+            </div>
+          ) : adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'FINANCE' ? (
             <PaymentPage
               participants={participants}
               adminRole={adminRole}
@@ -564,7 +584,13 @@ export default function App() {
         {currentRoute.startsWith('/admin') &&
           currentRoute !== '/admin/scanner' &&
           currentRoute !== '/admin/pembayaran' &&
-          (adminRole ? (
+          (isRefreshingAuth ? (
+            <div className="min-h-[60vh] flex items-center justify-center">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-5 text-slate-200 shadow-xl">
+                Memverifikasi akses panitia…
+              </div>
+            </div>
+          ) : adminRole ? (
             <AdminDashboard
               user={user}
               adminRole={adminRole}
