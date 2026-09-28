@@ -336,10 +336,97 @@ export async function verifyAdminRole(
   return null;
 }
 
+/**
+ * Cloudflare Workers & Node-compatible JSON body parser middleware.
+ * Uses native Web API / Node streams instead of body-parser/raw-body/iconv-lite,
+ * eliminating the "Uncaught TypeError: require_streams(...) is not a function" error.
+ */
+export function workersJsonParser(req: Request, res: Response, next: (err?: any) => void) {
+  // 1. If body is already parsed
+  if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+    return next();
+  }
+
+  // 2. Skip methods that do not carry request bodies
+  const method = (req.method || '').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    req.body = req.body || {};
+    return next();
+  }
+
+  // 3. Check Content-Type
+  const contentType = (req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    req.body = req.body || {};
+    return next();
+  }
+
+  // 4. Handle Web Request if underlying req has text()/json() (Fetch API / Workers)
+  if (typeof (req as any).text === 'function') {
+    (req as any)
+      .text()
+      .then((rawText: string) => {
+        if (!rawText || !rawText.trim()) {
+          req.body = {};
+          return next();
+        }
+        try {
+          req.body = JSON.parse(rawText);
+          next();
+        } catch {
+          res.status(400).json({ success: false, error: 'Invalid JSON payload' });
+        }
+      })
+      .catch(() => {
+        res.status(400).json({ success: false, error: 'Failed to read request body' });
+      });
+    return;
+  }
+
+  // 5. Standard Node.js IncomingMessage stream handling (Cloudflare Workers httpServerHandler)
+  const chunks: Buffer[] = [];
+  let totalLength = 0;
+  const maxLimit = 10 * 1024 * 1024; // 10MB limit
+
+  req.on('data', (chunk: any) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalLength += buf.length;
+    if (totalLength > maxLimit) {
+      req.destroy();
+      res.status(413).json({ success: false, error: 'Payload too large' });
+      return;
+    }
+    chunks.push(buf);
+  });
+
+  req.on('end', () => {
+    if (chunks.length === 0) {
+      req.body = {};
+      return next();
+    }
+    try {
+      const raw = Buffer.concat(chunks).toString('utf-8').trim();
+      if (!raw) {
+        req.body = {};
+      } else {
+        req.body = JSON.parse(raw);
+      }
+      next();
+    } catch {
+      res.status(400).json({ success: false, error: 'Invalid JSON payload' });
+    }
+  });
+
+  req.on('error', () => {
+    res.status(400).json({ success: false, error: 'Failed to read request stream' });
+  });
+}
+
 export function createExpressApp() {
   const app = express();
 
-  app.use(express.json({ limit: '10mb' }));
+  // Cloudflare Workers-compatible native JSON parser (replaces express.json() to eliminate iconv-lite/require_streams crash)
+  app.use(workersJsonParser);
 
   // ==========================================
   // HEALTH CHECK (Requirement 24)
