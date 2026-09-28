@@ -1,0 +1,10 @@
+{
+  "name": "EventQR - Sistem Pendaftaran Acara",
+  "description": "Sistem Pengelolaan Pendaftaran Acara Terintegrasi Google Forms, Google Sheets, QR Code, dan Check-in",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
