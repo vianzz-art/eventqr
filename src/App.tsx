@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { User } from 'firebase/auth';
 import { Navbar } from './components/Navbar';
 import { AuthModal } from './components/AuthModal';
@@ -284,6 +284,68 @@ export default function App() {
       refreshData();
     }
   }, [accessToken, settings.spreadsheetId, refreshData]);
+
+  // Near-real-time cross-admin synchronization. Google Sheets is the shared
+  // source of truth, so every open admin panel refreshes the latest participant
+  // and activity data automatically instead of requiring manual refreshes.
+  // Polling pauses while the tab is hidden and resumes immediately on return.
+  const liveSyncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    if (!accessToken || !settings.spreadsheetId) return;
+
+    let cancelled = false;
+
+    const syncLatestSharedData = async () => {
+      if (cancelled || document.visibilityState === 'hidden' || liveSyncInFlightRef.current) {
+        return;
+      }
+
+      liveSyncInFlightRef.current = true;
+      try {
+        const [latestParticipants, latestLogs] = await Promise.all([
+          readParticipants(accessToken, settings.spreadsheetId),
+          readLogs(accessToken, settings.spreadsheetId),
+        ]);
+
+        if (cancelled) return;
+
+        setParticipants(latestParticipants);
+        setLogs(latestLogs);
+      } catch (err) {
+        console.warn('Live sync notice:', err);
+      } finally {
+        liveSyncInFlightRef.current = false;
+      }
+    };
+
+    // Shared data: refresh immediately, then every 5 seconds.
+    syncLatestSharedData();
+    const dataIntervalId = window.setInterval(syncLatestSharedData, 5000);
+
+    // Authorization/role: refresh less often so the UI does not flicker every
+    // few seconds, while still picking up role/active-status changes promptly.
+    const authIntervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshAuthorization(accessToken, settings.spreadsheetId);
+      }
+    }, 30000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncLatestSharedData();
+        refreshAuthorization(accessToken, settings.spreadsheetId);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(dataIntervalId);
+      window.clearInterval(authIntervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [accessToken, settings.spreadsheetId, refreshAuthorization]);
 
   // Execute Check-in Handler
   const handleExecuteCheckIn = async (participant: Participant) => {
