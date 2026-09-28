@@ -11,6 +11,7 @@ import { ScannerPage } from './pages/ScannerPage';
 import { PaymentPage } from './pages/PaymentPage';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { HealthPage } from './pages/HealthPage';
+import { AccessDenied } from './components/AccessDenied';
 import {
   initAuth,
   logout,
@@ -44,7 +45,8 @@ export default function App() {
   // Auth State
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [adminRole, setAdminRole] = useState<AdminRole | null>('SUPER_ADMIN');
+  const [adminRole, setAdminRole] = useState<AdminRole | null>(null);
+  const [authDeniedReason, setAuthDeniedReason] = useState<string | null>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
   // App Data
@@ -155,16 +157,40 @@ export default function App() {
         body: JSON.stringify({ spreadsheetId: settings.spreadsheetId }),
       }).catch(() => {});
 
-      // 2. Admins & Roles
-      const admins = await readAdmins(accessToken, settings.spreadsheetId);
+      // 2. Admins & Roles - ADMIN SHEET IS SOLE SOURCE OF TRUTH (FAIL CLOSED)
       if (user?.email) {
-        const matched = admins.find((a) => a.email === user.email?.toLowerCase().trim() && a.active);
-        if (matched) {
-          setAdminRole(matched.role);
-        } else {
-          // Default to SUPER_ADMIN for connected Google Owner
-          setAdminRole('SUPER_ADMIN');
+        const cleanUserEmail = user.email.toLowerCase().trim();
+        try {
+          const admins = await readAdmins(accessToken, settings.spreadsheetId);
+          const matched = admins.find(
+            (a) => a.email.toLowerCase().trim() === cleanUserEmail && a.active
+          );
+
+          if (matched) {
+            setAdminRole(matched.role);
+            setAuthDeniedReason(null);
+          } else {
+            // Check if inactive or not registered at all (DO NOT FALL BACK TO SUPER_ADMIN)
+            const isInactive = admins.some(
+              (a) => a.email.toLowerCase().trim() === cleanUserEmail && !a.active
+            );
+            setAdminRole(null);
+            setAuthDeniedReason(
+              isInactive
+                ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
+                : 'Akun Google Anda belum terdaftar di Google Sheets ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.'
+            );
+          }
+        } catch (authErr) {
+          console.warn('Gagal membaca data ADMIN dari Google Sheets:', authErr);
+          setAdminRole(null);
+          setAuthDeniedReason(
+            'Gagal memverifikasi hak akses dari Google Sheets ADMIN (Layanan tidak dapat diakses).'
+          );
         }
+      } else {
+        setAdminRole(null);
+        setAuthDeniedReason(null);
       }
 
       // 3. Participants
@@ -203,12 +229,20 @@ export default function App() {
       };
     }
 
+    if (!adminRole) {
+      return {
+        success: false,
+        message: 'Akses ditolak: Akun Anda belum terdaftar sebagai Panitia di Google Sheets ADMIN.',
+        participant,
+      };
+    }
+
     const res = await performCheckIn(
       accessToken,
       settings.spreadsheetId,
       participant,
       user?.displayName || user?.email?.split('@')[0] || 'Panitia',
-      adminRole || 'CHECKIN'
+      adminRole
     );
 
     if (res.success || res.alreadyCheckedIn) {
@@ -227,13 +261,17 @@ export default function App() {
   // Undo Check-in Handler
   const handleUndoCheckIn = async (participant: Participant, reason: string) => {
     if (!accessToken || !settings.spreadsheetId) return;
+    if (!adminRole || (adminRole !== 'SUPER_ADMIN' && adminRole !== 'ADMIN')) {
+      alert('Akses ditolak: Hanya SUPER_ADMIN dan ADMIN yang diizinkan membatalkan check-in.');
+      return;
+    }
 
     const updated = await undoCheckIn(
       accessToken,
       settings.spreadsheetId,
       participant,
       user?.displayName || 'Admin',
-      adminRole || 'ADMIN',
+      adminRole,
       reason
     );
 
@@ -250,6 +288,13 @@ export default function App() {
     notes?: string
   ) => {
     if (!accessToken || !settings.spreadsheetId) return;
+    if (
+      !adminRole ||
+      (adminRole !== 'SUPER_ADMIN' && adminRole !== 'ADMIN' && adminRole !== 'FINANCE')
+    ) {
+      alert('Akses ditolak: Hanya SUPER_ADMIN, ADMIN, dan FINANCE yang diizinkan memperbarui pembayaran.');
+      return;
+    }
 
     const updated = await updatePaymentStatus(
       accessToken,
@@ -257,7 +302,7 @@ export default function App() {
       participant,
       newStatus,
       user?.displayName || 'Finance',
-      adminRole || 'FINANCE',
+      adminRole,
       notes
     );
 
@@ -276,13 +321,17 @@ export default function App() {
     setQrModalParticipant(participant);
   };
 
-  // Save Settings
+  // Save Settings (SUPER_ADMIN only)
   const handleSaveSettings = async (newSettings: Partial<EventSettings>) => {
+    if (adminRole !== 'SUPER_ADMIN') {
+      alert('FORBIDDEN: Hanya SUPER_ADMIN yang memiliki wewenang mengubah konfigurasi sistem.');
+      return;
+    }
     const merged = { ...settings, ...newSettings };
     setSettings(merged);
     const targetSpreadsheetId = newSettings.spreadsheetId || settings.spreadsheetId;
     if (accessToken && targetSpreadsheetId) {
-      await saveSettings(accessToken, targetSpreadsheetId, newSettings, adminRole || undefined);
+      await saveSettings(accessToken, targetSpreadsheetId, newSettings, adminRole);
     } else {
       // Sync to backend persistent storage directly
       try {
@@ -300,15 +349,19 @@ export default function App() {
     }
   };
 
-  // Delete Single Participant (Requirement K & M)
+  // Delete Single Participant (SUPER_ADMIN & ADMIN only)
   const handleDeleteParticipant = async (participant: Participant) => {
     if (!accessToken || !settings.spreadsheetId) return;
+    if (!adminRole || (adminRole !== 'SUPER_ADMIN' && adminRole !== 'ADMIN')) {
+      alert('Akses ditolak: Hanya SUPER_ADMIN dan ADMIN yang diizinkan menghapus peserta.');
+      return;
+    }
     const res = await deleteParticipant(
       accessToken,
       settings.spreadsheetId,
       participant,
       user?.displayName || 'Admin',
-      adminRole || 'ADMIN'
+      adminRole
     );
     setParticipants((prev) => prev.filter((p) => p.id !== participant.id));
     if (participantDetail?.id === participant.id) {
@@ -318,14 +371,18 @@ export default function App() {
     return res;
   };
 
-  // Reset Entire Database (Requirement L & M)
+  // Reset Entire Database (SUPER_ADMIN only)
   const handleResetAllData = async () => {
     if (!accessToken || !settings.spreadsheetId) return;
+    if (adminRole !== 'SUPER_ADMIN') {
+      alert('FORBIDDEN: Hanya SUPER_ADMIN yang memiliki wewenang me-reset database.');
+      return;
+    }
     const res = await resetAllData(
       accessToken,
       settings.spreadsheetId,
       user?.displayName || 'Super Admin',
-      adminRole || 'SUPER_ADMIN'
+      adminRole
     );
     setParticipants([]);
     setParticipantDetail(null);
@@ -337,6 +394,9 @@ export default function App() {
     await logout();
     setUser(null);
     setAccessToken(null);
+    setAdminRole(null);
+    setAuthDeniedReason(null);
+    navigate('/');
   };
 
   return (
@@ -386,30 +446,53 @@ export default function App() {
           />
         )}
 
-        {(currentRoute === '/scanner' || currentRoute === '/admin/scanner') && (
-          <ScannerPage
-            participants={participants}
-            adminRole={adminRole}
-            adminName={user?.displayName || user?.email?.split('@')[0] || 'Panitia'}
-            onExecuteCheckIn={handleExecuteCheckIn}
-            onRefreshData={refreshData}
-            navigate={navigate}
-          />
-        )}
+        {(currentRoute === '/scanner' || currentRoute === '/admin/scanner') &&
+          (adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'CHECKIN' ? (
+            <ScannerPage
+              participants={participants}
+              adminRole={adminRole}
+              adminName={user?.displayName || user?.email?.split('@')[0] || 'Panitia'}
+              onExecuteCheckIn={handleExecuteCheckIn}
+              onRefreshData={refreshData}
+              navigate={navigate}
+            />
+          ) : (
+            <AccessDenied
+              email={user?.email}
+              reason={
+                authDeniedReason ||
+                'Halaman Scanner Check-in hanya dapat diakses oleh Panitia (SUPER_ADMIN, ADMIN, atau CHECKIN).'
+              }
+              onNavigateHome={() => navigate('/')}
+              onLogout={handleLogout}
+            />
+          ))}
 
-        {(currentRoute === '/payment' || currentRoute === '/admin/pembayaran') && (
-          <PaymentPage
-            participants={participants}
-            adminRole={adminRole}
-            adminName={user?.displayName || 'Finance'}
-            onUpdatePayment={handleUpdatePayment}
-            onRefreshData={refreshData}
-          />
-        )}
+        {(currentRoute === '/payment' || currentRoute === '/admin/pembayaran') &&
+          (adminRole === 'SUPER_ADMIN' || adminRole === 'ADMIN' || adminRole === 'FINANCE' ? (
+            <PaymentPage
+              participants={participants}
+              adminRole={adminRole}
+              adminName={user?.displayName || 'Finance'}
+              onUpdatePayment={handleUpdatePayment}
+              onRefreshData={refreshData}
+            />
+          ) : (
+            <AccessDenied
+              email={user?.email}
+              reason={
+                authDeniedReason ||
+                'Halaman Verifikasi Pembayaran hanya dapat diakses oleh Panitia (SUPER_ADMIN, ADMIN, atau FINANCE).'
+              }
+              onNavigateHome={() => navigate('/')}
+              onLogout={handleLogout}
+            />
+          ))}
 
         {currentRoute.startsWith('/admin') &&
           currentRoute !== '/admin/scanner' &&
-          currentRoute !== '/admin/pembayaran' && (
+          currentRoute !== '/admin/pembayaran' &&
+          (adminRole ? (
             <AdminDashboard
               user={user}
               adminRole={adminRole}
@@ -443,7 +526,17 @@ export default function App() {
                   : 'DASHBOARD'
               }
             />
-          )}
+          ) : (
+            <AccessDenied
+              email={user?.email}
+              reason={
+                authDeniedReason ||
+                'Panel Panitia hanya dapat diakses oleh akun yang terdaftar aktif di lembar Google Sheets ADMIN.'
+              }
+              onNavigateHome={() => navigate('/')}
+              onLogout={handleLogout}
+            />
+          ))}
 
         {currentRoute === '/health' && (
           <HealthPage

@@ -256,84 +256,216 @@ let isSyncingActive = false;
 let syncStartedAt = 0;
 let syncLockedBy = '';
 
-export async function verifyGoogleUser(token: string): Promise<{ email: string; name: string } | null> {
+export interface RoleVerificationResult {
+  authenticated: boolean;
+  authorized: boolean;
+  role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN' | null;
+  email: string | null;
+  name: string | null;
+  uid?: string | null;
+  reason?:
+    | 'NOT_REGISTERED_AS_ADMIN'
+    | 'ADMIN_ACCOUNT_INACTIVE'
+    | 'AUTHORIZATION_DATA_UNAVAILABLE'
+    | 'UNAUTHENTICATED'
+    | null;
+}
+
+export async function verifyGoogleUser(
+  token: string
+): Promise<{ email: string; name: string; uid?: string } | null> {
+  if (!token) return null;
+
+  // 1. Primary Check: Google OAuth userinfo endpoint
   try {
     const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return null;
-    const data: any = await res.json();
-    return {
-      email: (data.email || '').trim().toLowerCase(),
-      name: data.name || '',
-    };
-  } catch (err) {
-    return null;
-  }
-}
-
-export async function verifyAdminRole(
-  token: string,
-  spreadsheetId?: string
-): Promise<{ email: string; name: string; role: string; active: boolean } | null> {
-  const googleUser = await verifyGoogleUser(token);
-  if (!googleUser || !googleUser.email) return null;
-
-  const currentConfig = readServerConfig();
-  const targetSheetId = spreadsheetId || currentConfig.spreadsheetId;
-
-  // 1. Primary Check: Google Sheets ADMIN sheet
-  if (targetSheetId) {
-    try {
-      const res = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${targetSheetId}/values/ADMIN!A2:E50`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (res.ok) {
-        const data: any = await res.json();
-        const rows: string[][] = data.values || [];
-        for (const r of rows) {
-          const email = (r[2] || '').trim().toLowerCase();
-          const active = (r[4] || 'TRUE').toUpperCase() === 'TRUE';
-          if (email === googleUser.email) {
-            return {
-              email: googleUser.email,
-              name: r[1] || googleUser.name,
-              role: (r[3] || 'ADMIN').toUpperCase(),
-              active,
-            };
-          }
-        }
+    if (res.ok) {
+      const data: any = await res.json();
+      if (data.email) {
+        return {
+          email: (data.email || '').trim().toLowerCase(),
+          name: data.name || '',
+          uid: data.sub || '',
+        };
       }
-    } catch (e) {
-      console.warn('Notice reading ADMIN sheet in backend:', e);
     }
+  } catch (err) {
+    // Continue to check Firebase ID token
   }
 
-  // 2. Persistent configuration check: author of lastConfigUpdatedBy in SETTINGS
-  const lastAuthorEmail = currentConfig.lastConfigUpdatedBy?.match(/<([^>]+)>|\(([^)]+)\)/);
-  const matchedAuthor = (lastAuthorEmail?.[1] || lastAuthorEmail?.[2] || '').trim().toLowerCase();
-  if (matchedAuthor && googleUser.email === matchedAuthor) {
-    return {
-      email: googleUser.email,
-      name: googleUser.name || 'Super Admin',
-      role: 'SUPER_ADMIN',
-      active: true,
-    };
-  }
-
-  // 3. Fallback to default owner or optional env var
-  const defaultOwner = (process.env.PRIMARY_SUPER_ADMIN || 'bwateditvianz@gmail.com').toLowerCase();
-  if (googleUser.email === defaultOwner) {
-    return {
-      email: googleUser.email,
-      name: googleUser.name || 'Super Admin',
-      role: 'SUPER_ADMIN',
-      active: true,
-    };
+  // 2. Secondary Check: Firebase ID token validation via Google Identity Toolkit
+  try {
+    const apiKey = 'AIzaSyAvsl-_BVkQtB_n3ADEIXsashqK5kVLiFU';
+    const fbRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+      }
+    );
+    if (fbRes.ok) {
+      const fbData: any = await fbRes.json();
+      const fbUser = fbData.users?.[0];
+      if (fbUser && fbUser.email) {
+        return {
+          email: fbUser.email.trim().toLowerCase(),
+          name: fbUser.displayName || '',
+          uid: fbUser.localId || '',
+        };
+      }
+    }
+  } catch (err) {
+    // Both token types failed verification
   }
 
   return null;
+}
+
+/**
+ * SOURCE OF TRUTH: Google Sheets -> ADMIN
+ * NEVER fails open. NEVER assumes a new Google account is SUPER_ADMIN.
+ * SETTINGS sheet is NOT an admin authority.
+ */
+export async function verifyAdminRole(
+  token: string,
+  spreadsheetId?: string
+): Promise<RoleVerificationResult> {
+  const googleUser = await verifyGoogleUser(token);
+  if (!googleUser || !googleUser.email) {
+    console.log('[SECURITY] LOGIN_DENIED: Identity token unverified or invalid.');
+    return {
+      authenticated: false,
+      authorized: false,
+      role: null,
+      email: null,
+      name: null,
+      reason: 'UNAUTHENTICATED',
+    };
+  }
+
+  const cleanEmail = googleUser.email.trim().toLowerCase();
+  const currentConfig = readServerConfig();
+  const targetSheetId = spreadsheetId || currentConfig.spreadsheetId;
+
+  // FAIL CLOSED if no spreadsheet is configured yet
+  if (!targetSheetId) {
+    const emergencyOwner = (process.env.PRIMARY_SUPER_ADMIN || 'bwateditvianz@gmail.com')
+      .trim()
+      .toLowerCase();
+    if (cleanEmail === emergencyOwner) {
+      console.log(`[SECURITY] ROLE_RESOLVED: Emergency setup mode for primary owner ${cleanEmail}`);
+      return {
+        authenticated: true,
+        authorized: true,
+        role: 'SUPER_ADMIN',
+        email: cleanEmail,
+        name: googleUser.name || 'Super Admin',
+        uid: googleUser.uid,
+      };
+    }
+    console.log(
+      `[SECURITY] LOGIN_DENIED: System unconfigured and ${cleanEmail} is NOT emergency owner.`
+    );
+    return {
+      authenticated: true,
+      authorized: false,
+      role: null,
+      email: cleanEmail,
+      name: googleUser.name,
+      uid: googleUser.uid,
+      reason: 'NOT_REGISTERED_AS_ADMIN',
+    };
+  }
+
+  // Primary and SOLE authority: Google Sheets ADMIN sheet
+  try {
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${targetSheetId}/values/ADMIN!A2:H100`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+
+    if (!res.ok) {
+      console.warn(
+        `[SECURITY] FAIL_CLOSED: Cannot read ADMIN sheet from ${targetSheetId} (HTTP ${res.status})`
+      );
+      return {
+        authenticated: true,
+        authorized: false,
+        role: null,
+        email: cleanEmail,
+        name: googleUser.name,
+        uid: googleUser.uid,
+        reason: 'AUTHORIZATION_DATA_UNAVAILABLE',
+      };
+    }
+
+    const data: any = await res.json();
+    const rows: string[][] = data.values || [];
+
+    for (const r of rows) {
+      const email = (r[2] || '').trim().toLowerCase();
+      if (email === cleanEmail) {
+        const active = (r[4] || 'TRUE').trim().toUpperCase() === 'TRUE';
+        if (!active) {
+          console.log(`[SECURITY] LOGIN_DENIED: Admin account "${cleanEmail}" is INACTIVE.`);
+          return {
+            authenticated: true,
+            authorized: false,
+            role: null,
+            email: cleanEmail,
+            name: r[1] || googleUser.name,
+            uid: googleUser.uid,
+            reason: 'ADMIN_ACCOUNT_INACTIVE',
+          };
+        }
+
+        const rawRole = (r[3] || 'ADMIN').trim().toUpperCase();
+        let role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN' = 'ADMIN';
+        if (rawRole === 'SUPER_ADMIN') role = 'SUPER_ADMIN';
+        else if (rawRole === 'FINANCE') role = 'FINANCE';
+        else if (rawRole === 'CHECKIN') role = 'CHECKIN';
+        else role = 'ADMIN';
+
+        console.log(`[SECURITY] LOGIN_SUCCESS: "${cleanEmail}" authorized with role "${role}".`);
+        return {
+          authenticated: true,
+          authorized: true,
+          role,
+          email: cleanEmail,
+          name: r[1] || googleUser.name,
+          uid: googleUser.uid,
+        };
+      }
+    }
+
+    // Email NOT in ADMIN sheet -> DENY ACCESS (NEVER FALL BACK TO SUPER_ADMIN)
+    console.log(
+      `[SECURITY] LOGIN_DENIED: "${cleanEmail}" is NOT registered in ADMIN sheet. reason=NOT_REGISTERED_AS_ADMIN`
+    );
+    return {
+      authenticated: true,
+      authorized: false,
+      role: null,
+      email: cleanEmail,
+      name: googleUser.name,
+      uid: googleUser.uid,
+      reason: 'NOT_REGISTERED_AS_ADMIN',
+    };
+  } catch (err) {
+    console.error(`[SECURITY] FAIL_CLOSED: Error reading ADMIN sheet:`, err);
+    return {
+      authenticated: true,
+      authorized: false,
+      role: null,
+      email: cleanEmail,
+      name: googleUser.name,
+      uid: googleUser.uid,
+      reason: 'AUTHORIZATION_DATA_UNAVAILABLE',
+    };
+  }
 }
 
 export function createExpressApp() {
@@ -461,49 +593,69 @@ export function createExpressApp() {
   // ADMIN AUTH & AUTHORIZATION ENDPOINTS
   // ==========================================
 
-  // Verify Google User & Role from ADMIN sheet
+  // Verify Google User & Role from ADMIN sheet (Fail closed, single source of truth)
   app.post('/api/admin/verify-role', async (req: Request, res: Response) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ success: false, error: 'Token autentikasi tidak ditemukan.' });
+      res.status(401).json({
+        authenticated: false,
+        authorized: false,
+        role: null,
+        error: 'Token autentikasi tidak ditemukan.',
+        reason: 'UNAUTHENTICATED',
+      });
       return;
     }
 
     const token = authHeader.split(' ')[1];
+    const { spreadsheetId } = req.body || {};
     const config = readServerConfig();
-    const admin = await verifyAdminRole(token, config.spreadsheetId);
+    const result = await verifyAdminRole(token, spreadsheetId || config.spreadsheetId);
 
-    if (!admin) {
-      res.status(403).json({
-        success: false,
-        error: 'AKUN BELUM TERDAFTAR SEBAGAI ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.',
+    if (!result.authenticated) {
+      res.status(401).json({
+        authenticated: false,
+        authorized: false,
+        role: null,
+        error: 'Token autentikasi tidak valid atau sudah kedaluwarsa.',
+        reason: result.reason || 'UNAUTHENTICATED',
       });
       return;
     }
 
-    if (!admin.active) {
-      res.status(403).json({
-        success: false,
-        error: 'Akun Anda sedang dinonaktifkan oleh Super Admin.',
+    if (!result.authorized) {
+      const statusCode = result.reason === 'AUTHORIZATION_DATA_UNAVAILABLE' ? 503 : 403;
+      res.status(statusCode).json({
+        authenticated: true,
+        authorized: false,
+        role: null,
+        email: result.email,
+        name: result.name,
+        reason: result.reason,
+        error:
+          result.reason === 'ADMIN_ACCOUNT_INACTIVE'
+            ? 'Akun Anda sedang dinonaktifkan oleh Super Admin.'
+            : result.reason === 'AUTHORIZATION_DATA_UNAVAILABLE'
+            ? 'Layanan verifikasi Google Sheets sedang tidak dapat diakses. Coba lagi beberapa saat.'
+            : 'Akun Anda belum terdaftar sebagai Panitia di Google Sheets ADMIN. Hubungi Super Admin.',
       });
       return;
     }
 
-    // Auto-sync persistent server configuration from Google Sheets SETTINGS in background
-    syncConfigFromGoogleSheets(token, config.spreadsheetId).catch(() => {});
+    // Auto-sync persistent server configuration from Google Sheets SETTINGS in background if authorized
+    syncConfigFromGoogleSheets(token, spreadsheetId || config.spreadsheetId).catch(() => {});
 
     res.json({
-      success: true,
-      admin: {
-        email: admin.email,
-        name: admin.name,
-        role: admin.role,
-        active: admin.active,
-      },
+      authenticated: true,
+      authorized: true,
+      role: result.role,
+      email: result.email,
+      name: result.name,
+      uid: result.uid,
     });
   });
 
-  // Pull latest configuration directly from Google Sheets SETTINGS
+  // Pull latest configuration directly from Google Sheets SETTINGS (Admin only)
   app.post('/api/config/sync-from-sheets', async (req: Request, res: Response) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -513,6 +665,15 @@ export function createExpressApp() {
 
     const token = authHeader.split(' ')[1];
     const { spreadsheetId } = req.body || {};
+    const authResult = await verifyAdminRole(token, spreadsheetId);
+    if (!authResult.authorized) {
+      res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN: Hanya akun Panitia terdaftar yang dapat menyinkronkan konfigurasi.',
+      });
+      return;
+    }
+
     const config = await syncConfigFromGoogleSheets(token, spreadsheetId);
     res.json({ success: true, config });
   });
@@ -527,9 +688,9 @@ export function createExpressApp() {
 
     const token = authHeader.split(' ')[1];
     const currentConfig = readServerConfig();
-    const admin = await verifyAdminRole(token, currentConfig.spreadsheetId);
+    const authResult = await verifyAdminRole(token, currentConfig.spreadsheetId);
 
-    if (!admin || admin.role !== 'SUPER_ADMIN' || !admin.active) {
+    if (!authResult.authorized || authResult.role !== 'SUPER_ADMIN') {
       res.status(403).json({
         success: false,
         error: 'FORBIDDEN: Hanya SUPER_ADMIN yang memiliki hak mengubah konfigurasi sistem.',
@@ -540,7 +701,7 @@ export function createExpressApp() {
     const newConfig = writeServerConfig({
       ...req.body,
       lastConfigUpdated: new Date().toISOString(),
-      lastConfigUpdatedBy: `${admin.name} (${admin.email})`,
+      lastConfigUpdatedBy: `${authResult.name} (${authResult.email})`,
     });
 
     res.json({ success: true, config: newConfig });

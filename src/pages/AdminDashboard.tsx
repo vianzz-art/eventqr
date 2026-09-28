@@ -259,7 +259,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         settings.formId,
         settings.qrFolderId,
         `${adminName} (AutoSync)`,
-        adminRole || 'ADMIN'
+        adminRole!
       );
       if (res.added > 0) {
         setSyncSummary(`🎉 AUTO-SYNC: ${res.added} Data Pendaftaran Baru Masuk Otomatis ke Baris 2 Database!`);
@@ -382,7 +382,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           role: newAdminRole,
         },
         adminName,
-        adminRole || 'SUPER_ADMIN'
+        adminRole!
       );
       setAdminActionMsg({ type: 'success', text: `Admin ${newAdminName} (${newAdminEmail}) berhasil ditambahkan!` });
       setNewAdminName('');
@@ -407,7 +407,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         admin.email,
         !admin.active,
         adminName,
-        adminRole || 'SUPER_ADMIN'
+        adminRole!
       );
       await loadAdmins();
       await onRefreshData();
@@ -426,7 +426,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         targetEmail,
         newRole,
         adminName,
-        adminRole || 'SUPER_ADMIN'
+        adminRole!
       );
       await loadAdmins();
       await onRefreshData();
@@ -536,7 +536,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         settings.formId,
         settings.qrFolderId,
         adminName,
-        adminRole || 'ADMIN'
+        adminRole!
       );
       setSyncSummary(res.summaryMessage);
       await onRefreshData();
@@ -557,7 +557,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         settings.spreadsheetId,
         settings.formId,
         adminName,
-        adminRole || 'ADMIN'
+        adminRole!
       );
       alert(`Retry selesai: ${res.retried} dicoba ulang, ${res.succeeded} berhasil, ${res.failed} masih gagal.`);
       await onRefreshData();

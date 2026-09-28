@@ -245,8 +245,8 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* User Auth Section & Switcher */}
           <div className="flex items-center gap-2.5">
-            {/* Mode Switcher Button */}
-            {user && (
+            {/* Mode Switcher Button (Only for authorized Panitia/Admin) */}
+            {user && adminRole && (
               <button
                 onClick={() => navigate(isAdminArea ? '/' : '/admin')}
                 className="hidden sm:inline-flex items-center gap-1 text-[11px] font-bold px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-200 transition-colors cursor-pointer"
@@ -262,19 +262,31 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <span className="text-xs font-semibold text-slate-100 max-w-[120px] truncate">
                     {user.displayName || user.email?.split('@')[0]}
                   </span>
-                  <span className="text-[10px] text-emerald-400 font-bold tracking-tight">
-                    {adminRole || 'GUEST'}
+                  <span
+                    className={`text-[10px] font-bold tracking-tight ${
+                      adminRole ? 'text-emerald-400' : 'text-slate-400'
+                    }`}
+                  >
+                    {adminRole || 'BUKAN PANITIA'}
                   </span>
                 </div>
                 {user.photoURL ? (
                   <img
                     src={user.photoURL}
                     alt={user.displayName || 'Admin'}
-                    className="w-8 h-8 rounded-full border border-emerald-500/40 object-cover"
+                    className={`w-8 h-8 rounded-full border object-cover ${
+                      adminRole ? 'border-emerald-500/40' : 'border-slate-600'
+                    }`}
                   />
                 ) : (
-                  <div className="w-8 h-8 rounded-full bg-emerald-600/30 flex items-center justify-center text-xs font-bold text-emerald-300">
-                    {(user.displayName?.[0] || user.email?.[0] || 'A').toUpperCase()}
+                  <div
+                    className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold ${
+                      adminRole
+                        ? 'bg-emerald-600/30 text-emerald-300'
+                        : 'bg-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {(user.displayName?.[0] || user.email?.[0] || 'U').toUpperCase()}
                   </div>
                 )}
                 <button
@@ -342,7 +354,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 >
                   Cek Tiket / QR
                 </button>
-                {user && (
+                {user && adminRole && (
                   <button
                     onClick={() => {
                       navigate('/admin');
