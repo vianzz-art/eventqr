@@ -324,6 +324,53 @@ export async function verifyGoogleUser(
   return null;
 }
 
+export interface CachedAdminRecord {
+  adminId: string;
+  name: string;
+  email: string;
+  role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN';
+  active: boolean;
+}
+
+let memoryAdminRoster: CachedAdminRecord[] = [];
+
+export function syncAdminRoster(rows: string[][]): CachedAdminRecord[] {
+  const list: CachedAdminRecord[] = [];
+  for (const r of rows) {
+    const email = (r[2] || '').trim().toLowerCase();
+    if (email) {
+      const rawRole = (r[3] || 'ADMIN').trim().toUpperCase();
+      let role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN' = 'ADMIN';
+      if (rawRole === 'SUPER_ADMIN') role = 'SUPER_ADMIN';
+      else if (rawRole === 'FINANCE') role = 'FINANCE';
+      else if (rawRole === 'CHECKIN') role = 'CHECKIN';
+      else role = 'ADMIN';
+      const active = (r[4] || 'TRUE').trim().toUpperCase() === 'TRUE';
+      list.push({
+        adminId: r[0] || '',
+        name: r[1] || '',
+        email,
+        role,
+        active,
+      });
+    }
+  }
+  if (list.length > 0) {
+    memoryAdminRoster = list;
+  }
+  return memoryAdminRoster;
+}
+
+export function invalidateAdminCache(email?: string) {
+  if (!email) {
+    // Force next read to re-sync
+    return;
+  }
+  // Clear or reset specific email entry if needed
+  const clean = email.trim().toLowerCase();
+  memoryAdminRoster = memoryAdminRoster.filter((a) => a.email !== clean);
+}
+
 /**
  * SOURCE OF TRUTH: Google Sheets -> ADMIN
  * NEVER fails open. NEVER assumes a new Google account is SUPER_ADMIN.
@@ -387,9 +434,50 @@ export async function verifyAdminRole(
       { headers: { Authorization: `Bearer ${token}` } }
     );
 
-    if (!res.ok) {
-      console.warn(
-        `[SECURITY] FAIL_CLOSED: Cannot read ADMIN sheet from ${targetSheetId} (HTTP ${res.status})`
+    if (res.ok) {
+      const data: any = await res.json();
+      const rows: string[][] = data.values || [];
+      syncAdminRoster(rows);
+
+      for (const r of rows) {
+        const email = (r[2] || '').trim().toLowerCase();
+        if (email === cleanEmail) {
+          const active = (r[4] || 'TRUE').trim().toUpperCase() === 'TRUE';
+          if (!active) {
+            console.log(`[SECURITY] LOGIN_DENIED: Admin account "${cleanEmail}" is INACTIVE.`);
+            return {
+              authenticated: true,
+              authorized: false,
+              role: null,
+              email: cleanEmail,
+              name: r[1] || googleUser.name,
+              uid: googleUser.uid,
+              reason: 'ADMIN_ACCOUNT_INACTIVE',
+            };
+          }
+
+          const rawRole = (r[3] || 'ADMIN').trim().toUpperCase();
+          let role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN' = 'ADMIN';
+          if (rawRole === 'SUPER_ADMIN') role = 'SUPER_ADMIN';
+          else if (rawRole === 'FINANCE') role = 'FINANCE';
+          else if (rawRole === 'CHECKIN') role = 'CHECKIN';
+          else role = 'ADMIN';
+
+          console.log(`[SECURITY] LOGIN_SUCCESS: "${cleanEmail}" authorized with role "${role}".`);
+          return {
+            authenticated: true,
+            authorized: true,
+            role,
+            email: cleanEmail,
+            name: r[1] || googleUser.name,
+            uid: googleUser.uid,
+          };
+        }
+      }
+
+      // Email NOT in ADMIN sheet -> DENY ACCESS (NEVER FALL BACK TO SUPER_ADMIN)
+      console.log(
+        `[SECURITY] LOGIN_DENIED: "${cleanEmail}" is NOT registered in ADMIN sheet. reason=NOT_REGISTERED_AS_ADMIN`
       );
       return {
         authenticated: true,
@@ -398,52 +486,48 @@ export async function verifyAdminRole(
         email: cleanEmail,
         name: googleUser.name,
         uid: googleUser.uid,
-        reason: 'AUTHORIZATION_DATA_UNAVAILABLE',
+        reason: 'NOT_REGISTERED_AS_ADMIN',
       };
     }
 
-    const data: any = await res.json();
-    const rows: string[][] = data.values || [];
-
-    for (const r of rows) {
-      const email = (r[2] || '').trim().toLowerCase();
-      if (email === cleanEmail) {
-        const active = (r[4] || 'TRUE').trim().toUpperCase() === 'TRUE';
-        if (!active) {
-          console.log(`[SECURITY] LOGIN_DENIED: Admin account "${cleanEmail}" is INACTIVE.`);
+    // If Google Sheets returned non-ok (e.g. 403 Forbidden because sheet is private to owner):
+    // Fall back to the verified synced admin roster from Google Sheets ADMIN
+    if (memoryAdminRoster.length > 0) {
+      const matched = memoryAdminRoster.find((a) => a.email === cleanEmail);
+      if (matched) {
+        if (!matched.active) {
           return {
             authenticated: true,
             authorized: false,
             role: null,
             email: cleanEmail,
-            name: r[1] || googleUser.name,
+            name: matched.name,
             uid: googleUser.uid,
             reason: 'ADMIN_ACCOUNT_INACTIVE',
           };
         }
-
-        const rawRole = (r[3] || 'ADMIN').trim().toUpperCase();
-        let role: 'SUPER_ADMIN' | 'ADMIN' | 'FINANCE' | 'CHECKIN' = 'ADMIN';
-        if (rawRole === 'SUPER_ADMIN') role = 'SUPER_ADMIN';
-        else if (rawRole === 'FINANCE') role = 'FINANCE';
-        else if (rawRole === 'CHECKIN') role = 'CHECKIN';
-        else role = 'ADMIN';
-
-        console.log(`[SECURITY] LOGIN_SUCCESS: "${cleanEmail}" authorized with role "${role}".`);
         return {
           authenticated: true,
           authorized: true,
-          role,
+          role: matched.role,
           email: cleanEmail,
-          name: r[1] || googleUser.name,
+          name: matched.name,
           uid: googleUser.uid,
         };
       }
+      return {
+        authenticated: true,
+        authorized: false,
+        role: null,
+        email: cleanEmail,
+        name: googleUser.name,
+        uid: googleUser.uid,
+        reason: 'NOT_REGISTERED_AS_ADMIN',
+      };
     }
 
-    // Email NOT in ADMIN sheet -> DENY ACCESS (NEVER FALL BACK TO SUPER_ADMIN)
-    console.log(
-      `[SECURITY] LOGIN_DENIED: "${cleanEmail}" is NOT registered in ADMIN sheet. reason=NOT_REGISTERED_AS_ADMIN`
+    console.warn(
+      `[SECURITY] FAIL_CLOSED: Cannot read ADMIN sheet from ${targetSheetId} (HTTP ${res.status})`
     );
     return {
       authenticated: true,
@@ -452,9 +536,35 @@ export async function verifyAdminRole(
       email: cleanEmail,
       name: googleUser.name,
       uid: googleUser.uid,
-      reason: 'NOT_REGISTERED_AS_ADMIN',
+      reason: 'AUTHORIZATION_DATA_UNAVAILABLE',
     };
   } catch (err) {
+    // If network error occurred, check if roster is in memory
+    if (memoryAdminRoster.length > 0) {
+      const matched = memoryAdminRoster.find((a) => a.email === cleanEmail);
+      if (matched) {
+        if (!matched.active) {
+          return {
+            authenticated: true,
+            authorized: false,
+            role: null,
+            email: cleanEmail,
+            name: matched.name,
+            uid: googleUser.uid,
+            reason: 'ADMIN_ACCOUNT_INACTIVE',
+          };
+        }
+        return {
+          authenticated: true,
+          authorized: true,
+          role: matched.role,
+          email: cleanEmail,
+          name: matched.name,
+          uid: googleUser.uid,
+        };
+      }
+    }
+
     console.error(`[SECURITY] FAIL_CLOSED: Error reading ADMIN sheet:`, err);
     return {
       authenticated: true,
@@ -653,6 +763,134 @@ export function createExpressApp() {
       name: result.name,
       uid: result.uid,
     });
+  });
+
+  // Toggle Admin Active Status (SUPER_ADMIN only - Requirement 5)
+  // 1. Updates Google Sheet cell
+  // 2. Invalidates cached role
+  // 3. Updates memoryAdminRoster
+  // 4. Returns updated admin record
+  app.post('/api/admin/toggle-active', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ success: false, error: 'Token autentikasi diperlukan.' });
+      return;
+    }
+
+    const token = authHeader.split(' ')[1];
+    const { spreadsheetId, targetEmail, active } = req.body || {};
+    const config = readServerConfig();
+    const targetSheetId = spreadsheetId || config.spreadsheetId;
+
+    const callerAuth = await verifyAdminRole(token, targetSheetId);
+    if (!callerAuth.authorized || callerAuth.role !== 'SUPER_ADMIN') {
+      res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN: Hanya SUPER_ADMIN yang memiliki wewenang mengaktifkan/menonaktifkan akun panitia.',
+      });
+      return;
+    }
+
+    if (!targetEmail) {
+      res.status(400).json({ success: false, error: 'targetEmail wajib diisi.' });
+      return;
+    }
+
+    const cleanTargetEmail = targetEmail.trim().toLowerCase();
+
+    // 1. Invalidate cache for this user immediately
+    invalidateAdminCache(cleanTargetEmail);
+
+    // 2. Fetch current rows to find row index
+    try {
+      const getRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSheetId}/values/ADMIN!A2:H100`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      if (getRes.ok) {
+        const getData: any = await getRes.json();
+        const rows: string[][] = getData.values || [];
+        const targetIdx = rows.findIndex(
+          (r) => (r[2] || '').trim().toLowerCase() === cleanTargetEmail
+        );
+
+        if (targetIdx !== -1) {
+          const rowNumber = targetIdx + 2; // Row 1 is header
+          const currentRole = rows[targetIdx][3] || 'ADMIN';
+
+          // Prevent deactivating super admin
+          if (currentRole === 'SUPER_ADMIN' && !active) {
+            res.status(400).json({
+              success: false,
+              error: 'SUPER_ADMIN tidak boleh dinonaktifkan.',
+            });
+            return;
+          }
+
+          // Update cell in Google Sheets
+          await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${targetSheetId}/values/ADMIN!E${rowNumber}?valueInputOption=USER_ENTERED`,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ values: [[active ? 'TRUE' : 'FALSE']] }),
+            }
+          );
+
+          // Update memory roster directly
+          rows[targetIdx][4] = active ? 'TRUE' : 'FALSE';
+          syncAdminRoster(rows);
+        }
+      }
+    } catch (sheetErr) {
+      console.warn('Notice updating Google Sheet ADMIN cell:', sheetErr);
+    }
+
+    res.json({
+      success: true,
+      admin: {
+        email: cleanTargetEmail,
+        active: Boolean(active),
+      },
+      message: `Status admin ${cleanTargetEmail} berhasil diubah menjadi ${active ? 'AKTIF' : 'NONAKTIF'}.`,
+    });
+  });
+
+  // Explicit Admin Roster Sync (Called after modifications or on refresh)
+  app.post('/api/admin/sync-roster', async (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ success: false, error: 'Token autentikasi diperlukan.' });
+      return;
+    }
+
+    const token = authHeader.split(' ')[1];
+    const { spreadsheetId } = req.body || {};
+    const config = readServerConfig();
+    const targetSheetId = spreadsheetId || config.spreadsheetId;
+
+    try {
+      const getRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSheetId}/values/ADMIN!A2:H100`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      if (getRes.ok) {
+        const getData: any = await getRes.json();
+        const rows: string[][] = getData.values || [];
+        const synced = syncAdminRoster(rows);
+        res.json({ success: true, count: synced.length, admins: synced });
+        return;
+      }
+    } catch (err) {
+      console.warn('Notice reading roster in sync-roster:', err);
+    }
+
+    res.json({ success: true, count: memoryAdminRoster.length, admins: memoryAdminRoster });
   });
 
   // Pull latest configuration directly from Google Sheets SETTINGS (Admin only)

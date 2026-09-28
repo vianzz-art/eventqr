@@ -384,6 +384,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         adminName,
         adminRole!
       );
+
+      // Sync backend roster
+      fetch('/api/admin/sync-roster', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ spreadsheetId: settings.spreadsheetId }),
+      }).catch(() => {});
+
       setAdminActionMsg({ type: 'success', text: `Admin ${newAdminName} (${newAdminEmail}) berhasil ditambahkan!` });
       setNewAdminName('');
       setNewAdminEmail('');
@@ -397,7 +408,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Toggle admin active handler
+  // Toggle admin active handler (Requirement 5)
   const handleToggleAdminStatus = async (admin: AdminUser) => {
     if (!accessToken || !settings.spreadsheetId) return;
     try {
@@ -409,6 +420,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         adminName,
         adminRole!
       );
+
+      // Notify backend to update memory roster & invalidate cached role immediately
+      await fetch('/api/admin/toggle-active', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          spreadsheetId: settings.spreadsheetId,
+          targetEmail: admin.email,
+          active: !admin.active,
+        }),
+      }).catch(() => {});
+
       await loadAdmins();
       await onRefreshData();
     } catch (err: any) {
@@ -428,6 +454,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         adminName,
         adminRole!
       );
+
+      // Notify backend to re-sync roster
+      fetch('/api/admin/sync-roster', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ spreadsheetId: settings.spreadsheetId }),
+      }).catch(() => {});
+
       await loadAdmins();
       await onRefreshData();
     } catch (err: any) {

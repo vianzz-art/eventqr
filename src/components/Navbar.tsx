@@ -17,6 +17,7 @@ import {
   X,
   FileText,
   Activity,
+  RefreshCw,
 } from 'lucide-react';
 import { AdminRole } from '../types';
 
@@ -27,6 +28,8 @@ interface NavbarProps {
   adminRole: AdminRole | null;
   onOpenLogin: () => void;
   onLogout: () => void;
+  onRefreshAuth?: () => Promise<any>;
+  isRefreshingAuth?: boolean;
   eventName: string;
   formUrl: string;
 }
@@ -38,6 +41,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   adminRole,
   onOpenLogin,
   onLogout,
+  onRefreshAuth,
+  isRefreshingAuth = false,
   eventName,
   formUrl,
 }) => {
@@ -262,13 +267,29 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <span className="text-xs font-semibold text-slate-100 max-w-[120px] truncate">
                     {user.displayName || user.email?.split('@')[0]}
                   </span>
-                  <span
-                    className={`text-[10px] font-bold tracking-tight ${
-                      adminRole ? 'text-emerald-400' : 'text-slate-400'
-                    }`}
-                  >
-                    {adminRole || 'BUKAN PANITIA'}
-                  </span>
+                  <div className="flex items-center gap-1">
+                    <span
+                      className={`text-[10px] font-bold tracking-tight ${
+                        adminRole ? 'text-emerald-400' : 'text-slate-400'
+                      }`}
+                    >
+                      {adminRole || 'BUKAN PANITIA'}
+                    </span>
+                    {onRefreshAuth && (
+                      <button
+                        onClick={onRefreshAuth}
+                        disabled={isRefreshingAuth}
+                        title="Segarkan Hak Akses Akun"
+                        className="p-0.5 rounded text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-2.5 h-2.5 ${
+                            isRefreshingAuth ? 'animate-spin text-emerald-400' : ''
+                          }`}
+                        />
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {user.photoURL ? (
                   <img
@@ -363,6 +384,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className="w-full text-left py-2 px-3 rounded-lg bg-emerald-500/10 text-emerald-400 font-bold"
                   >
                     Buka Panel Admin →
+                  </button>
+                )}
+                {user && !adminRole && onRefreshAuth && (
+                  <button
+                    onClick={async () => {
+                      await onRefreshAuth();
+                      setMobileMenuOpen(false);
+                    }}
+                    disabled={isRefreshingAuth}
+                    className="w-full text-left py-2 px-3 rounded-lg bg-emerald-500/10 text-emerald-400 font-bold flex items-center justify-between"
+                  >
+                    <span>Segarkan Hak Akses Akun</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingAuth ? 'animate-spin' : ''}`} />
                   </button>
                 )}
               </>

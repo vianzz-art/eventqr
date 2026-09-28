@@ -1,9 +1,11 @@
 import React from 'react';
-import { ShieldAlert, ArrowLeft, LogOut, HelpCircle } from 'lucide-react';
+import { ShieldAlert, ArrowLeft, LogOut, HelpCircle, RefreshCw } from 'lucide-react';
 
 interface AccessDeniedProps {
   email?: string | null;
   reason?: string | null;
+  isRefreshingAuth?: boolean;
+  onRefreshAuth?: () => Promise<any>;
   onNavigateHome: () => void;
   onLogout: () => void;
 }
@@ -11,6 +13,8 @@ interface AccessDeniedProps {
 export const AccessDenied: React.FC<AccessDeniedProps> = ({
   email,
   reason,
+  isRefreshingAuth = false,
+  onRefreshAuth,
   onNavigateHome,
   onLogout,
 }) => {
@@ -52,12 +56,25 @@ export const AccessDenied: React.FC<AccessDeniedProps> = ({
         )}
 
         <div className="bg-slate-800/40 border border-slate-700/50 rounded-xl p-3 text-[11px] text-slate-400 text-left mb-6">
-          <p className="font-semibold text-slate-300 mb-1">Cara Mendapatkan Akses:</p>
+          <p className="font-semibold text-slate-300 mb-1">Sudah ditambahkan / diaktifkan oleh Super Admin?</p>
           <p>
-            Hubungi Super Admin acara agar email Anda didaftarkan pada baris lembar{' '}
-            <code className="text-emerald-400 bg-slate-950 px-1 py-0.5 rounded">ADMIN</code> di Google Spreadsheet resmi.
+            Jika Super Admin baru saja menambahkan atau mengaktifkan email Anda di lembar{' '}
+            <code className="text-emerald-400 bg-slate-950 px-1 py-0.5 rounded">ADMIN</code>, klik tombol{' '}
+            <strong className="text-white">"Segarkan Akun"</strong> di bawah untuk membaca status hak akses terbaru.
           </p>
         </div>
+
+        {/* Primary Action: Refresh authorization */}
+        {onRefreshAuth && (
+          <button
+            onClick={onRefreshAuth}
+            disabled={isRefreshingAuth}
+            className="w-full mb-3 inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition-colors cursor-pointer shadow-lg shadow-emerald-900/30"
+          >
+            <RefreshCw className={`w-4 h-4 ${isRefreshingAuth ? 'animate-spin' : ''}`} />
+            <span>{isRefreshingAuth ? 'Memeriksa Hak Akses Terbaru...' : 'Segarkan Akun / Cek Ulang'}</span>
+          </button>
+        )}
 
         <div className="flex flex-col sm:flex-row gap-2.5">
           <button

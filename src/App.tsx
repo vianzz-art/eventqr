@@ -47,6 +47,7 @@ export default function App() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [adminRole, setAdminRole] = useState<AdminRole | null>(null);
   const [authDeniedReason, setAuthDeniedReason] = useState<string | null>(null);
+  const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
   // App Data
@@ -122,21 +123,98 @@ export default function App() {
     loadSystemConfig();
   }, [loadSystemConfig]);
 
+  // Dedicated Authorization Verifier - Calls backend /api/admin/verify-role (Source of truth)
+  const refreshAuthorization = useCallback(
+    async (tokenToUse?: string | null, targetSheetId?: string) => {
+      const activeToken = tokenToUse || accessToken;
+      const sheetId = targetSheetId || settings.spreadsheetId;
+      if (!activeToken) {
+        setAdminRole(null);
+        setAuthDeniedReason(null);
+        return null;
+      }
+
+      setIsRefreshingAuth(true);
+      try {
+        const res = await fetch('/api/admin/verify-role', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ spreadsheetId: sheetId }),
+        });
+
+        const data = await res.json();
+        if (data.authorized && data.role) {
+          setAdminRole(data.role);
+          setAuthDeniedReason(null);
+          return data.role;
+        } else {
+          setAdminRole(null);
+          setAuthDeniedReason(
+            data.error ||
+              (data.reason === 'ADMIN_ACCOUNT_INACTIVE'
+                ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
+                : 'Akun Google Anda belum terdaftar di Google Sheets ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.')
+          );
+          return null;
+        }
+      } catch (err) {
+        console.warn('Notice verifying admin authorization from backend:', err);
+        // Fallback: direct sheet read if backend endpoint is unavailable
+        if (sheetId && user?.email) {
+          try {
+            const admins = await readAdmins(activeToken, sheetId);
+            const cleanUserEmail = user.email.toLowerCase().trim();
+            const matched = admins.find(
+              (a) => a.email.toLowerCase().trim() === cleanUserEmail && a.active
+            );
+            if (matched) {
+              setAdminRole(matched.role);
+              setAuthDeniedReason(null);
+              return matched.role;
+            }
+          } catch (e) {}
+        }
+        setAdminRole(null);
+        setAuthDeniedReason(
+          'Gagal memverifikasi hak akses dari Google Sheets ADMIN (Layanan tidak dapat diakses).'
+        );
+        return null;
+      } finally {
+        setIsRefreshingAuth(false);
+      }
+    },
+    [accessToken, settings.spreadsheetId, user]
+  );
+
   // Initialize Auth
   useEffect(() => {
     const unsubscribe = initAuth(
       async (u, token) => {
         setUser(u);
         setAccessToken(token);
+        // Always refresh authorization immediately upon sign-in / session restoration
+        refreshAuthorization(token, settings.spreadsheetId);
       },
       () => {
         // Not authenticated
         setUser(null);
         setAccessToken(null);
+        setAdminRole(null);
+        setAuthDeniedReason(null);
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [settings.spreadsheetId, refreshAuthorization]);
+
+  // Session Refresh: Trigger fresh authorization whenever opening /admin/* or reload occurs (Requirement 3)
+  useEffect(() => {
+    if (accessToken && currentRoute.startsWith('/admin')) {
+      refreshAuthorization(accessToken, settings.spreadsheetId);
+    }
+  }, [currentRoute, accessToken, settings.spreadsheetId, refreshAuthorization]);
 
   // Load Settings and Sheet Data
   const refreshData = useCallback(async () => {
@@ -158,40 +236,7 @@ export default function App() {
       }).catch(() => {});
 
       // 2. Admins & Roles - ADMIN SHEET IS SOLE SOURCE OF TRUTH (FAIL CLOSED)
-      if (user?.email) {
-        const cleanUserEmail = user.email.toLowerCase().trim();
-        try {
-          const admins = await readAdmins(accessToken, settings.spreadsheetId);
-          const matched = admins.find(
-            (a) => a.email.toLowerCase().trim() === cleanUserEmail && a.active
-          );
-
-          if (matched) {
-            setAdminRole(matched.role);
-            setAuthDeniedReason(null);
-          } else {
-            // Check if inactive or not registered at all (DO NOT FALL BACK TO SUPER_ADMIN)
-            const isInactive = admins.some(
-              (a) => a.email.toLowerCase().trim() === cleanUserEmail && !a.active
-            );
-            setAdminRole(null);
-            setAuthDeniedReason(
-              isInactive
-                ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
-                : 'Akun Google Anda belum terdaftar di Google Sheets ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.'
-            );
-          }
-        } catch (authErr) {
-          console.warn('Gagal membaca data ADMIN dari Google Sheets:', authErr);
-          setAdminRole(null);
-          setAuthDeniedReason(
-            'Gagal memverifikasi hak akses dari Google Sheets ADMIN (Layanan tidak dapat diakses).'
-          );
-        }
-      } else {
-        setAdminRole(null);
-        setAuthDeniedReason(null);
-      }
+      await refreshAuthorization(accessToken, settings.spreadsheetId);
 
       // 3. Participants
       const pts = await readParticipants(accessToken, settings.spreadsheetId);
@@ -203,7 +248,7 @@ export default function App() {
     } catch (err) {
       console.warn('Refresh data notice:', err);
     }
-  }, [accessToken, settings.spreadsheetId, user]);
+  }, [accessToken, settings.spreadsheetId, refreshAuthorization]);
 
   useEffect(() => {
     if (accessToken && settings.spreadsheetId) {
@@ -409,6 +454,8 @@ export default function App() {
         adminRole={adminRole}
         onOpenLogin={() => setIsAuthModalOpen(true)}
         onLogout={handleLogout}
+        onRefreshAuth={() => refreshAuthorization(accessToken, settings.spreadsheetId)}
+        isRefreshingAuth={isRefreshingAuth}
         eventName={settings.eventName}
         formUrl={settings.formUrl || settings.responderUri || ''}
       />
@@ -463,6 +510,8 @@ export default function App() {
                 authDeniedReason ||
                 'Halaman Scanner Check-in hanya dapat diakses oleh Panitia (SUPER_ADMIN, ADMIN, atau CHECKIN).'
               }
+              isRefreshingAuth={isRefreshingAuth}
+              onRefreshAuth={() => refreshAuthorization(accessToken, settings.spreadsheetId)}
               onNavigateHome={() => navigate('/')}
               onLogout={handleLogout}
             />
@@ -484,6 +533,8 @@ export default function App() {
                 authDeniedReason ||
                 'Halaman Verifikasi Pembayaran hanya dapat diakses oleh Panitia (SUPER_ADMIN, ADMIN, atau FINANCE).'
               }
+              isRefreshingAuth={isRefreshingAuth}
+              onRefreshAuth={() => refreshAuthorization(accessToken, settings.spreadsheetId)}
               onNavigateHome={() => navigate('/')}
               onLogout={handleLogout}
             />
@@ -533,6 +584,8 @@ export default function App() {
                 authDeniedReason ||
                 'Panel Panitia hanya dapat diakses oleh akun yang terdaftar aktif di lembar Google Sheets ADMIN.'
               }
+              isRefreshingAuth={isRefreshingAuth}
+              onRefreshAuth={() => refreshAuthorization(accessToken, settings.spreadsheetId)}
               onNavigateHome={() => navigate('/')}
               onLogout={handleLogout}
             />
@@ -554,6 +607,7 @@ export default function App() {
         onSuccess={(u, token) => {
           setUser(u);
           setAccessToken(token);
+          refreshAuthorization(token, settings.spreadsheetId);
         }}
       />
 

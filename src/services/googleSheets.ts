@@ -1207,7 +1207,7 @@ export async function readSyncHistory(
  */
 export async function readAdmins(accessToken: string, spreadsheetId: string): Promise<AdminUser[]> {
   const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ADMIN!A2:H50`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ADMIN!A2:H100`,
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
 
