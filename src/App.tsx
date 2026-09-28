@@ -123,11 +123,18 @@ export default function App() {
     loadSystemConfig();
   }, [loadSystemConfig]);
 
-  // Dedicated Authorization Verifier - Calls backend /api/admin/verify-role (Source of truth)
+  // Dedicated Authorization Verifier - backend first, then fresh ADMIN sheet fallback
   const refreshAuthorization = useCallback(
-    async (tokenToUse?: string | null, targetSheetId?: string) => {
+    async (
+      tokenToUse?: string | null,
+      targetSheetId?: string,
+      userToUse?: User | null
+    ) => {
       const activeToken = tokenToUse || accessToken;
       const sheetId = targetSheetId || settings.spreadsheetId;
+      const authUser = userToUse || getCurrentUser() || user;
+      const cleanUserEmail = authUser?.email?.trim().toLowerCase() || '';
+
       if (!activeToken) {
         setAdminRole(null);
         setAuthDeniedReason(null);
@@ -136,50 +143,64 @@ export default function App() {
 
       setIsRefreshingAuth(true);
       try {
-        const res = await fetch('/api/admin/verify-role', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${activeToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ spreadsheetId: sheetId }),
-        });
+        let backendData: any = null;
 
-        const data = await res.json();
-        if (data.authorized && data.role) {
-          setAdminRole(data.role);
-          setAuthDeniedReason(null);
-          return data.role;
-        } else {
-          setAdminRole(null);
-          setAuthDeniedReason(
-            data.error ||
-              (data.reason === 'ADMIN_ACCOUNT_INACTIVE'
-                ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
-                : 'Akun Google Anda belum terdaftar di Google Sheets ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.')
-          );
-          return null;
+        // Primary authorization path: backend verifier.
+        try {
+          const res = await fetch('/api/admin/verify-role', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${activeToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ spreadsheetId: sheetId }),
+          });
+
+          backendData = await res.json().catch(() => ({}));
+
+          if (backendData.authorized && backendData.role) {
+            setAdminRole(backendData.role);
+            setAuthDeniedReason(null);
+            return backendData.role as AdminRole;
+          }
+        } catch (backendErr) {
+          console.warn('Backend admin authorization unavailable:', backendErr);
         }
-      } catch (err) {
-        console.warn('Notice verifying admin authorization from backend:', err);
-        // Fallback: direct sheet read if backend endpoint is unavailable
-        if (sheetId && user?.email) {
+
+        // Fresh fallback: read the ADMIN sheet directly using the same authenticated
+        // Google access token. This also fixes the initial-login race where React
+        // state has not yet committed the new Firebase user.
+        if (sheetId && cleanUserEmail) {
           try {
             const admins = await readAdmins(activeToken, sheetId);
-            const cleanUserEmail = user.email.toLowerCase().trim();
             const matched = admins.find(
-              (a) => a.email.toLowerCase().trim() === cleanUserEmail && a.active
+              (a) => a.email?.trim().toLowerCase() === cleanUserEmail
             );
-            if (matched) {
+
+            if (matched?.active && matched.role) {
               setAdminRole(matched.role);
               setAuthDeniedReason(null);
               return matched.role;
             }
-          } catch (e) {}
+
+            setAdminRole(null);
+            setAuthDeniedReason(
+              matched && !matched.active
+                ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
+                : 'Akun Google Anda belum terdaftar di Google Sheets ADMIN. Hubungi Super Admin untuk menambahkan akun Anda.'
+            );
+            return null;
+          } catch (sheetErr) {
+            console.warn('Direct ADMIN sheet authorization failed:', sheetErr);
+          }
         }
+
         setAdminRole(null);
         setAuthDeniedReason(
-          'Gagal memverifikasi hak akses dari Google Sheets ADMIN (Layanan tidak dapat diakses).'
+          backendData?.error ||
+            (backendData?.reason === 'ADMIN_ACCOUNT_INACTIVE'
+              ? 'Akun Panitia Anda sedang dinonaktifkan oleh Super Admin.'
+              : 'Gagal memverifikasi hak akses dari Google Sheets ADMIN (Layanan tidak dapat diakses).')
         );
         return null;
       } finally {
@@ -196,7 +217,7 @@ export default function App() {
         setUser(u);
         setAccessToken(token);
         // Always refresh authorization immediately upon sign-in / session restoration
-        refreshAuthorization(token, settings.spreadsheetId);
+        refreshAuthorization(token, settings.spreadsheetId, u);
       },
       () => {
         // Not authenticated
@@ -607,7 +628,7 @@ export default function App() {
         onSuccess={(u, token) => {
           setUser(u);
           setAccessToken(token);
-          refreshAuthorization(token, settings.spreadsheetId);
+          refreshAuthorization(token, settings.spreadsheetId, u);
         }}
       />
 
