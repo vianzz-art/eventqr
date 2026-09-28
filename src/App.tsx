@@ -285,67 +285,143 @@ export default function App() {
     }
   }, [accessToken, settings.spreadsheetId, refreshData]);
 
-  // Near-real-time cross-admin synchronization. Google Sheets is the shared
-  // source of truth, so every open admin panel refreshes the latest participant
-  // and activity data automatically instead of requiring manual refreshes.
-  // Polling pauses while the tab is hidden and resumes immediately on return.
-  const liveSyncInFlightRef = useRef(false);
+  // Event-driven cross-admin synchronization.
+  // The UI subscribes to the Cloudflare realtime channel and refreshes only
+  // when another client/server announces a real data change. There is no
+  // 5-second polling loop. Data is replaced only when the fetched snapshot
+  // actually differs, preventing flicker.
+  const realtimeSocketRef = useRef<WebSocket | null>(null);
+  const realtimeReconnectTimerRef = useRef<number | null>(null);
+  const realtimeRefreshTimerRef = useRef<number | null>(null);
+  const realtimeRefreshInFlightRef = useRef(false);
+  const participantsFingerprintRef = useRef('');
+  const logsFingerprintRef = useRef('');
+
+  const refreshLatestSharedData = useCallback(async () => {
+    if (!accessToken || !settings.spreadsheetId || realtimeRefreshInFlightRef.current) {
+      return;
+    }
+
+    realtimeRefreshInFlightRef.current = true;
+    try {
+      const [latestParticipants, latestLogs] = await Promise.all([
+        readParticipants(accessToken, settings.spreadsheetId),
+        readLogs(accessToken, settings.spreadsheetId),
+      ]);
+
+      const nextParticipantsFingerprint = JSON.stringify(latestParticipants);
+      const nextLogsFingerprint = JSON.stringify(latestLogs);
+
+      if (participantsFingerprintRef.current !== nextParticipantsFingerprint) {
+        participantsFingerprintRef.current = nextParticipantsFingerprint;
+        setParticipants(latestParticipants);
+      }
+
+      if (logsFingerprintRef.current !== nextLogsFingerprint) {
+        logsFingerprintRef.current = nextLogsFingerprint;
+        setLogs(latestLogs);
+      }
+    } catch (err) {
+      console.warn('Realtime data refresh notice:', err);
+    } finally {
+      realtimeRefreshInFlightRef.current = false;
+    }
+  }, [accessToken, settings.spreadsheetId]);
+
+  const scheduleRealtimeRefresh = useCallback(() => {
+    if (realtimeRefreshTimerRef.current !== null) {
+      window.clearTimeout(realtimeRefreshTimerRef.current);
+    }
+
+    realtimeRefreshTimerRef.current = window.setTimeout(() => {
+      realtimeRefreshTimerRef.current = null;
+      void refreshLatestSharedData();
+    }, 180);
+  }, [refreshLatestSharedData]);
 
   useEffect(() => {
-    if (!accessToken || !settings.spreadsheetId) return;
+    if (!accessToken || !settings.spreadsheetId || !adminRole) return;
 
     let cancelled = false;
+    let reconnectAttempt = 0;
 
-    const syncLatestSharedData = async () => {
-      if (cancelled || document.visibilityState === 'hidden' || liveSyncInFlightRef.current) {
-        return;
-      }
+    const connect = () => {
+      if (cancelled) return;
 
-      liveSyncInFlightRef.current = true;
-      try {
-        const [latestParticipants, latestLogs] = await Promise.all([
-          readParticipants(accessToken, settings.spreadsheetId),
-          readLogs(accessToken, settings.spreadsheetId),
-        ]);
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const channel = encodeURIComponent(settings.spreadsheetId);
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/realtime?channel=${channel}`);
+      realtimeSocketRef.current = ws;
 
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        void refreshLatestSharedData();
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(String(event.data));
+          if (payload?.channel === settings.spreadsheetId || !payload?.channel) {
+            scheduleRealtimeRefresh();
+          }
+        } catch {
+          // Ignore malformed realtime frames.
+        }
+      };
+
+      ws.onclose = () => {
         if (cancelled) return;
+        realtimeSocketRef.current = null;
+        reconnectAttempt += 1;
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempt - 1, 5));
+        if (realtimeReconnectTimerRef.current !== null) {
+          window.clearTimeout(realtimeReconnectTimerRef.current);
+        }
+        realtimeReconnectTimerRef.current = window.setTimeout(() => {
+          realtimeReconnectTimerRef.current = null;
+          connect();
+        }, delay);
+      };
 
-        setParticipants(latestParticipants);
-        setLogs(latestLogs);
-      } catch (err) {
-        console.warn('Live sync notice:', err);
-      } finally {
-        liveSyncInFlightRef.current = false;
-      }
+      ws.onerror = () => {
+        // onclose handles reconnect.
+      };
     };
 
-    // Shared data: refresh immediately, then every 5 seconds.
-    syncLatestSharedData();
-    const dataIntervalId = window.setInterval(syncLatestSharedData, 5000);
-
-    // Authorization/role: refresh less often so the UI does not flicker every
-    // few seconds, while still picking up role/active-status changes promptly.
-    const authIntervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        refreshAuthorization(accessToken, settings.spreadsheetId);
-      }
-    }, 30000);
+    connect();
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        syncLatestSharedData();
-        refreshAuthorization(accessToken, settings.spreadsheetId);
+        scheduleRealtimeRefresh();
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       cancelled = true;
-      window.clearInterval(dataIntervalId);
-      window.clearInterval(authIntervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
+      if (realtimeReconnectTimerRef.current !== null) {
+        window.clearTimeout(realtimeReconnectTimerRef.current);
+        realtimeReconnectTimerRef.current = null;
+      }
+      if (realtimeRefreshTimerRef.current !== null) {
+        window.clearTimeout(realtimeRefreshTimerRef.current);
+        realtimeRefreshTimerRef.current = null;
+      }
+      if (realtimeSocketRef.current) {
+        realtimeSocketRef.current.close();
+        realtimeSocketRef.current = null;
+      }
     };
-  }, [accessToken, settings.spreadsheetId, refreshAuthorization]);
+  }, [accessToken, settings.spreadsheetId, adminRole, refreshLatestSharedData, scheduleRealtimeRefresh]);
+
+  // Initial shared snapshot after authentication/settings are available.
+  useEffect(() => {
+    if (accessToken && settings.spreadsheetId) {
+      void refreshLatestSharedData();
+    }
+  }, [accessToken, settings.spreadsheetId, refreshLatestSharedData]);
 
   // Execute Check-in Handler
   const handleExecuteCheckIn = async (participant: Participant) => {
