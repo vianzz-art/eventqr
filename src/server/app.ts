@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import { broadcastRealtime } from './realtime';
 
 // Define data file paths (active in Node.js environments)
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -582,6 +583,57 @@ export function createExpressApp() {
   const app = express();
 
   app.use(express.json({ limit: '10mb' }));
+
+  // Event-driven realtime notification for successful server-side mutations.
+  // The actual Google Sheets write remains the source of truth; this only broadcasts
+  // an invalidation event so connected admin clients can refresh once.
+  app.use((req, res, next) => {
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+    if (!isMutation) return next();
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const query = req.query && typeof req.query === 'object' ? req.query : {};
+
+    const channel = String(
+      body.spreadsheetId ||
+        body.spreadsheet_id ||
+        query.spreadsheetId ||
+        req.headers['x-spreadsheet-id'] ||
+        ''
+    ).trim();
+
+    if (!channel) return next();
+
+    res.on('finish', () => {
+      if (res.statusCode < 200 || res.statusCode >= 300) return;
+
+      const requestPath = req.path || '';
+      let type = 'DATA_CHANGED';
+
+      if (requestPath.includes('check-in') || requestPath.includes('checkin')) {
+        type = 'CHECKIN_UPDATED';
+      } else if (requestPath.includes('payment')) {
+        type = 'PAYMENT_UPDATED';
+      } else if (requestPath.includes('admin')) {
+        type = 'ADMIN_UPDATED';
+      } else if (requestPath.includes('config') || requestPath.includes('settings')) {
+        type = 'SETTINGS_UPDATED';
+      } else if (requestPath.includes('participant')) {
+        type = req.method === 'POST'
+          ? 'PARTICIPANT_CREATED'
+          : req.method === 'DELETE'
+            ? 'PARTICIPANT_DELETED'
+            : 'PARTICIPANT_UPDATED';
+      }
+
+      void broadcastRealtime(
+        channel,
+        type as Parameters<typeof broadcastRealtime>[1]
+      );
+    });
+
+    next();
+  });
 
   // ==========================================
   // HEALTH CHECK (Requirement 24)
