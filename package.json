@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "deploy": "wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run",
-    "clean": "rm -rf dist server.js"
+    "clean": "rm -rf dist server.js",
+    "postinstall": "node scripts/patch-iconv-lite.cjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
